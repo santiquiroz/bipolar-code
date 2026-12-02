@@ -5,7 +5,7 @@ from unittest.mock import Mock
 import pytest
 
 from app.models.provider import ProviderRegistry
-from app.models.smart import AGENT_IDS, DEFAULT_CLI_AGENTS
+from app.models.smart import AGENT_IDS, DEFAULT_CLI_AGENTS, CliAgent
 from app.services import providers_service
 from app.services.cli_agents.registry import parse_cursor_about
 
@@ -263,3 +263,85 @@ def test_registry_with_junie_keeps_the_user_order(config_dir):
     (config_dir / "providers.json").write_text(json.dumps(data), encoding="utf-8")
     registry = providers_service.load_registry()
     assert registry.delegation.tier_order == {"simple": ["deepseek", "muse"]}
+
+
+def test_antigravity_retired_models_migrate_to_hydrogen(config_dir):
+    data = _legacy_json()
+    antigravity = next(dict(d) for d in DEFAULT_CLI_AGENTS if d["id"] == "antigravity")
+    antigravity.update({
+        "default_model": "gemini-3.8-flash-high",
+        "model_by_tier": {
+            "trivial": "gemini-3.8-flash-low",
+            "simple": "gemini-3.8-flash-medium",
+            "standard": "gemini-3.8-flash-high",
+            "complex": "gemini-3.8-flash-high",
+        },
+        "alt_model_on_quota": "claude-sonnet-4-6",
+    })
+    data["cli_agents"] = [antigravity]
+    (config_dir / "providers.json").write_text(json.dumps(data), encoding="utf-8")
+
+    registry = providers_service.load_registry()
+    agent = next(a for a in registry.cli_agents if a.base == "antigravity")
+
+    assert agent.default_model == "gemini-4-hydrogen-high"
+    assert agent.model_by_tier == {
+        "trivial": "gemini-4-hydrogen-low",
+        "simple": "gemini-4-hydrogen-medium",
+        "standard": "gemini-4-hydrogen-high",
+        "complex": "gemini-4-hydrogen-high",
+    }
+    assert agent.alt_model_on_quota == ""
+
+    persisted = ProviderRegistry(**json.loads((config_dir / "providers.json").read_text(encoding="utf-8")))
+    persisted_agent = next(a for a in persisted.cli_agents if a.base == "antigravity")
+    assert persisted_agent.default_model == "gemini-4-hydrogen-high"
+    assert persisted_agent.model_by_tier["simple"] == "gemini-4-hydrogen-medium"
+    assert persisted_agent.alt_model_on_quota == ""
+
+
+def test_antigravity_migration_keeps_user_models(config_dir):
+    data = _legacy_json()
+    antigravity = next(dict(d) for d in DEFAULT_CLI_AGENTS if d["id"] == "antigravity")
+    antigravity.update({
+        "default_model": "gemini-4-hydrogen-xhigh",
+        "model_by_tier": {"standard": "my-custom-model"},
+        "alt_model_on_quota": "some-alt",
+    })
+    data["cli_agents"] = [antigravity]
+    (config_dir / "providers.json").write_text(json.dumps(data), encoding="utf-8")
+
+    registry = providers_service.load_registry()
+    agent = next(a for a in registry.cli_agents if a.base == "antigravity")
+
+    assert agent.default_model == "gemini-4-hydrogen-xhigh"
+    assert agent.model_by_tier == {"standard": "my-custom-model"}
+    assert agent.alt_model_on_quota == "some-alt"
+
+
+def test_antigravity_migration_is_idempotent(config_dir):
+    data = _legacy_json()
+    antigravity = next(dict(d) for d in DEFAULT_CLI_AGENTS if d["id"] == "antigravity")
+    antigravity.update({
+        "default_model": "gemini-3.8-flash-high",
+        "model_by_tier": {"trivial": "gemini-3.8-flash-low"},
+        "alt_model_on_quota": "claude-sonnet-4-6",
+    })
+    data["cli_agents"] = [antigravity]
+    (config_dir / "providers.json").write_text(json.dumps(data), encoding="utf-8")
+
+    first = providers_service.load_registry()
+    first_agent = next(a for a in first.cli_agents if a.base == "antigravity")
+    second = providers_service.load_registry()
+    second_agent = next(a for a in second.cli_agents if a.base == "antigravity")
+
+    assert second_agent == first_agent
+    assert providers_service._migrate_antigravity_models(second) == []
+
+
+def test_fresh_antigravity_seed_uses_hydrogen():
+    entry = next(d for d in DEFAULT_CLI_AGENTS if d["id"] == "antigravity")
+
+    assert entry["default_model"] == "gemini-4-hydrogen-high"
+    assert all(model.startswith("gemini-4-hydrogen-") for model in entry["model_by_tier"].values())
+    assert CliAgent(**entry).alt_model_on_quota == ""

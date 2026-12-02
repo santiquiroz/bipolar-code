@@ -35,6 +35,9 @@ log = get_logger(__name__)
 _registry_lock = threading.Lock()
 _switch_lock = asyncio.Lock()
 
+_RETIRED_ANTIGRAVITY_MODEL_RE = re.compile(r"^gemini-3\.8-flash-(low|medium|high)$")
+_OLD_ANTIGRAVITY_ALT_MODEL = "claude-sonnet-4-6"  # agy dropped the old slugs and second pool on 2026-12-01
+
 LITELLM_PORT = 4001
 _LITELLM_IDENTITY = ProcessIdentity(
     name_prefixes=("python", "litellm"), port=LITELLM_PORT, cmdline_marker="litellm",
@@ -296,6 +299,40 @@ def _seed_claude_tier_models(registry: ProviderRegistry) -> list[str]:
     return seeded
 
 
+def _map_retired_antigravity_model(model: str) -> str:
+    match = _RETIRED_ANTIGRAVITY_MODEL_RE.fullmatch(model)
+    if not match:
+        return model
+    return f"gemini-4-hydrogen-{match.group(1)}"
+
+
+def _migrate_antigravity_models(registry: ProviderRegistry) -> list[str]:
+    migrated: list[str] = []
+    for agent in registry.cli_agents:
+        if agent.base != "antigravity":
+            continue
+
+        mapped_default = _map_retired_antigravity_model(agent.default_model)
+        if mapped_default != agent.default_model:
+            agent.default_model = mapped_default
+            migrated.append(f"{agent.key}.default_model")
+
+        mapped_tiers = {
+            tier: _map_retired_antigravity_model(model)
+            for tier, model in agent.model_by_tier.items()
+        }
+        for tier, model in mapped_tiers.items():
+            if model != agent.model_by_tier[tier]:
+                migrated.append(f"{agent.key}.model_by_tier.{tier}")
+        if mapped_tiers != agent.model_by_tier:
+            agent.model_by_tier = mapped_tiers
+
+        if agent.alt_model_on_quota == _OLD_ANTIGRAVITY_ALT_MODEL:
+            agent.alt_model_on_quota = ""
+            migrated.append(f"{agent.key}.alt_model_on_quota")
+    return migrated
+
+
 def _seed_nvidia_model_info(registry: ProviderRegistry) -> list[str]:
     seeded: list[str] = []
     agent = next((a for a in registry.cli_agents if a.id == "nvidia"), None)
@@ -324,6 +361,7 @@ def _seed_smart_defaults(registry: ProviderRegistry) -> list[str]:
             registry.cli_agents.append(CliAgent(**defaults))
             seeded.append(f"cli:{defaults['id']}")
     seeded += _seed_claude_tier_models(registry)
+    seeded += _migrate_antigravity_models(registry)
     _seed_agent_order(registry, existing, "deepseek")
     _seed_agent_order(registry, existing, "muse")
     _seed_agent_order(registry, existing, "openrouter")

@@ -200,7 +200,7 @@ def test_copilot_parse_jsonl_prefers_last_assistant_message_and_keeps_error_flag
 def test_antigravity_refuses_without_deny_list(tmp_path, monkeypatch, clean_env):
     monkeypatch.setenv("GEMINI_CLI_HOME", str(tmp_path))
     with pytest.raises(ad.AdapterUnsafe, match="agy_deny_list_missing"):
-        ad.AntigravityAdapter().build(_agent("antigravity"), "agy.exe", "j", "t", "gemini-3.8-flash-low", tmp_path, "simple", 600)
+        ad.AntigravityAdapter().build(_agent("antigravity"), "agy.exe", "j", "t", "gemini-4-hydrogen-low", tmp_path, "simple", 600)
 
 
 def test_antigravity_build_with_deny_list_and_effort_only_for_gemini(tmp_path, monkeypatch, clean_env):

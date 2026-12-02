@@ -161,10 +161,9 @@ DEFAULT_CLI_AGENTS: list[dict] = [
     {
         "id": "antigravity", "name": "Google Antigravity CLI (agy)",
         "supported_tiers": ["trivial", "simple", "standard", "complex"],
-        "default_model": "gemini-3.8-flash-high",
-        "model_by_tier": {"trivial": "gemini-3.8-flash-low", "simple": "gemini-3.8-flash-low",
-                          "standard": "gemini-3.8-flash-high", "complex": "gemini-3.8-flash-high"},
-        "alt_model_on_quota": "claude-sonnet-4-6",
+        "default_model": "gemini-4-hydrogen-high",
+        "model_by_tier": {"trivial": "gemini-4-hydrogen-low", "simple": "gemini-4-hydrogen-low",
+                          "standard": "gemini-4-hydrogen-high", "complex": "gemini-4-hydrogen-high"},
         "quota_reset": "weekly", "cost_weight": 1.0, "priority": 45,
     },
     {
