@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Literal, Optional
 
-SignalKind = Literal["rate_limit", "quota_exhausted", "auth", "overloaded", "network_error", "model_unavailable"]
+SignalKind = Literal["rate_limit", "quota_exhausted", "auth", "overloaded", "network_error", "model_unavailable", "stalled"]
 
 
 def _status_code(code: int) -> str:

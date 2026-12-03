@@ -211,7 +211,7 @@ async def test_review_tampered_terminates_without_escalation(env, monkeypatch):
     _two_reviewers(env, monkeypatch)
     calls = []
 
-    async def fake(rt, agent, model, timeout_s, task=None, read_only=False):
+    async def fake(rt, agent, model, timeout_s, task=None, read_only=False, idle_timeout_s=0):
         calls.append((agent.id, read_only))
         if not read_only:
             return _ok_text("hecho")
@@ -234,7 +234,7 @@ async def test_review_change_with_concurrent_job_is_not_tampered(env, monkeypatc
     _two_reviewers(env, monkeypatch)
     ws = env["workspace"]
 
-    async def fake(rt, agent, model, timeout_s, task=None, read_only=False):
+    async def fake(rt, agent, model, timeout_s, task=None, read_only=False, idle_timeout_s=0):
         if not read_only:
             return _ok_text("hecho")
         # otro job, en el mismo workspace, sigue corriendo mientras el revisor lee
@@ -261,7 +261,7 @@ async def test_review_change_with_unavailable_signal_is_not_tampered(env, monkey
     _two_reviewers(env, monkeypatch)
     ws = env["workspace"]
 
-    async def fake(rt, agent, model, timeout_s, task=None, read_only=False):
+    async def fake(rt, agent, model, timeout_s, task=None, read_only=False, idle_timeout_s=0):
         if not read_only:
             return _ok_text("hecho")
         if agent.id == "claude":
@@ -287,7 +287,7 @@ async def test_review_unsupported_citations_falls_to_next_reviewer(env, monkeypa
     _two_reviewers(env, monkeypatch)
     fake_citation = [{"issue": "falso", "file": "noexiste.py", "quote": "nada"}]
 
-    async def fake(rt, agent, model, timeout_s, task=None, read_only=False):
+    async def fake(rt, agent, model, timeout_s, task=None, read_only=False, idle_timeout_s=0):
         if not read_only:
             return _ok_text("hecho")
         if agent.id == "claude":
@@ -310,7 +310,7 @@ async def test_review_unsupported_without_next_reviewer_is_skipped(env, monkeypa
     monkeypatch.setattr(broker, "_review_candidates", lambda *a, **kw: [agents["claude"]])
     fake_citation = [{"issue": "falso", "file": "noexiste.py", "quote": "nada"}]
 
-    async def fake(rt, agent, model, timeout_s, task=None, read_only=False):
+    async def fake(rt, agent, model, timeout_s, task=None, read_only=False, idle_timeout_s=0):
         if not read_only:
             return _ok_text("hecho")
         return _ok_text(_verdict_text("revise", fake_citation))

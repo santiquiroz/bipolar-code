@@ -215,6 +215,8 @@ def mark_signal(
             _set(entry, "unavailable", now + timedelta(seconds=AUTH_UNAVAILABLE_SECONDS), "auth", signal.excerpt)
         elif signal.kind == "model_unavailable":
             _set(entry, "unavailable", now + timedelta(seconds=MODEL_UNAVAILABLE_SECONDS), "model_unavailable", signal.excerpt)
+        elif signal.kind == "stalled":
+            _set(entry, "cooling", now + timedelta(seconds=max(30, min(3600, cooldown_s))), "stalled", signal.excerpt)
         _persist()
 
 

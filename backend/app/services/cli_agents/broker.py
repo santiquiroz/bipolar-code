@@ -28,7 +28,7 @@ from app.models.smart import CliAgent
 from app.services import budget_service, health_service, providers_service, usage_tracker
 from app.services.cli_agents import deletions, job_ledger, outcome_stats, registry as agents_registry, reviewer, session, verifier
 from app.services.cli_agents.worker_status import STOP_STATUSES, parse_worker_status
-from app.services.cli_agents.adapters import NVIDIA_MODEL_RE, OPENROUTER_FREE_MODEL_RE, TEXT_CONSTRAINTS, AdapterResult, AdapterUnsafe, AntigravityAdapter, CursorAdapter, account_env, adapter_for, supports_read_only, verify_hint, verify_tools, with_allowed_tools
+from app.services.cli_agents.adapters import NVIDIA_MODEL_RE, OPENROUTER_FREE_MODEL_RE, TEXT_CONSTRAINTS, AdapterResult, AdapterUnsafe, AntigravityAdapter, CursorAdapter, LaunchSpec, account_env, adapter_for, supports_read_only, verify_hint, verify_tools, with_allowed_tools
 from app.services.route_classifier import classify_task
 
 log = get_logger(__name__)
@@ -38,6 +38,7 @@ OUTPUT_CAP = 2_000_000
 LOG_CAP = 5_000_000
 QUEUE_MULTIPLIER = 4
 GIT_TIMEOUT = 10
+IDLE_POLL_S = 15.0
 STREAM_LIMIT = 16 * 1024 * 1024
 OVERSIZED_LINE_MARK = "[línea omitida: supera el límite de lectura]"
 PARSE_TAIL_LINES = 2000
@@ -564,36 +565,67 @@ async def _run_ollama(rt: JobRuntime, agent: CliAgent, model: str, task: str, ti
     return AttemptOutcome(ok=True, returncode=0, result=AdapterResult(text="".join(chunks)))
 
 
-async def _run_attempt(rt: JobRuntime, agent: CliAgent, model: str, timeout_s: int, task: Optional[str] = None, read_only: bool = False) -> AttemptOutcome:
+def _launch_spec(rt: JobRuntime, agent: CliAgent, exe: str, model: str, timeout_s: int, task: Optional[str], read_only: bool) -> LaunchSpec:
+    text = (task or rt.request.task) + ("" if read_only else verify_hint(rt.request.verify))
+    spec = adapter_for(agent.base).build(agent, exe, rt.job.id, text, model, rt.workspace, rt.job.tier, timeout_s, read_only=read_only)
+    if not read_only and agent.base in ("claude", "openrouter", "nvidia") and rt.request.verify:
+        # El broker ya corre estos comandos en el host; permitírselos al delegado no amplía nada
+        spec.argv = with_allowed_tools(spec.argv, verify_tools(rt.request.verify))
+    spec.env.update(account_env(agent))
+    return spec
+
+
+def _start_watchdog(rt: JobRuntime, idle_timeout_s: int, read_only: bool) -> Optional[asyncio.Task]:
+    return asyncio.create_task(_idle_watchdog(rt, idle_timeout_s)) if idle_timeout_s > 0 and not read_only else None
+
+
+def _discard_pointer_file(spec: LaunchSpec) -> None:
+    if spec.pointer_file is not None:
+        try:
+            spec.pointer_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _stalled_outcome(rt: JobRuntime, agent: CliAgent, returncode: Optional[int], idle_timeout_s: int) -> AttemptOutcome:
+    _emit(rt, {"event": "stalled", "agent_id": agent.id, "idle_s": idle_timeout_s})
+    return AttemptOutcome(
+        ok=False,
+        returncode=returncode,
+        error="stalled",
+        signal=QuotaSignal("stalled", None, f"sin salida ni cambios en el workspace durante {idle_timeout_s} s"),
+    )
+
+
+def _outcome_from_output(agent: CliAgent, spec: LaunchSpec, rc: Optional[int], stdout: str, stderr: str) -> AttemptOutcome:
+    result = adapter_for(agent.base).parse(stdout, stderr, rc, spec.out_file)
+    signal = signal_from_attempt(rc, stdout, stderr, result.structured_error)
+    ok = rc == 0 and not result.structured_error and signal is None
+    return AttemptOutcome(ok=ok, returncode=rc, signal=signal, result=result, error="" if ok else (result.text[-300:] or f"exit {rc}"))
+
+
+async def _run_attempt(rt: JobRuntime, agent: CliAgent, model: str, timeout_s: int, task: Optional[str] = None, read_only: bool = False, idle_timeout_s: int = 0) -> AttemptOutcome:
     if agent.base == "ollama":
         return await _run_ollama(rt, agent, model, task or rt.request.task, timeout_s)
     exe = agents_registry.resolve_exe(agent)
     if not exe:
         return AttemptOutcome(ok=False, error="not_installed")
     try:
-        text = (task or rt.request.task) + ("" if read_only else verify_hint(rt.request.verify))
-        spec = adapter_for(agent.base).build(agent, exe, rt.job.id, text, model, rt.workspace, rt.job.tier, timeout_s, read_only=read_only)
-        if not read_only and agent.base in ("claude", "openrouter", "nvidia") and rt.request.verify:
-            # El broker ya corre estos comandos en el host; permitírselos al delegado no amplía nada
-            spec.argv = with_allowed_tools(spec.argv, verify_tools(rt.request.verify))
-        spec.env.update(account_env(agent))
+        spec = _launch_spec(rt, agent, exe, model, timeout_s, task, read_only)
     except AdapterUnsafe as e:
         return AttemptOutcome(ok=False, error=str(e))
     _emit(rt, {"event": "status", "status": "running", "agent_id": agent.id, "model": model, "argv": spec.redacted})
+    watchdog = _start_watchdog(rt, idle_timeout_s, read_only)
     try:
         rc, stdout, stderr, timed_out = await _run_subprocess(rt, spec)
     finally:
-        if spec.pointer_file is not None:
-            try:
-                spec.pointer_file.unlink(missing_ok=True)
-            except OSError:
-                pass
+        stalled = await _stop_watchdog(watchdog)
+        _discard_pointer_file(spec)
+    if stalled:
+        return _stalled_outcome(rt, agent, rc, idle_timeout_s)
     if timed_out:
         return AttemptOutcome(ok=False, returncode=rc, error="timeout", timed_out=True)
-    result = adapter_for(agent.base).parse(stdout, stderr, rc, spec.out_file)
-    signal = signal_from_attempt(rc, stdout, stderr, result.structured_error)
-    ok = rc == 0 and not result.structured_error and signal is None
-    return AttemptOutcome(ok=ok, returncode=rc, signal=signal, result=result, error="" if ok else (result.text[-300:] or f"exit {rc}"))
+    return _outcome_from_output(agent, spec, rc, stdout, stderr)
 
 
 def _status_lines(workspace: Path) -> list[str]:
@@ -606,6 +638,53 @@ def _status_lines(workspace: Path) -> list[str]:
     except (OSError, subprocess.SubprocessError):
         return []
     return [line for line in out.stdout.splitlines() if line.strip() and not line[3:].startswith(".bipolar/")]
+
+
+def _status_entry(workspace: Path, line: str) -> tuple:
+    path = workspace / line[3:].split(" -> ")[-1].strip().strip('"')
+    try:
+        st = path.stat()
+        return (line, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (line, None, None)
+
+
+def _workspace_fingerprint(workspace: Path) -> Optional[tuple]:
+    if not (workspace / ".git").exists():
+        return None
+    return tuple(sorted(_status_entry(workspace, line) for line in _status_lines(workspace)))
+
+
+async def _idle_watchdog(rt: JobRuntime, idle_timeout_s: int) -> bool:
+    fp = await asyncio.to_thread(_workspace_fingerprint, rt.workspace)
+    if fp is None:
+        return False
+    loop = asyncio.get_running_loop()
+    last = (rt.output_bytes, fp)
+    last_change = loop.time()
+    while True:
+        await asyncio.sleep(IDLE_POLL_S)
+        fp = await asyncio.to_thread(_workspace_fingerprint, rt.workspace)
+        current = (rt.output_bytes, fp)
+        if current != last:
+            last = current
+            last_change = loop.time()
+        elif loop.time() - last_change >= idle_timeout_s:
+            _kill_live_process(rt)
+            return True
+
+
+async def _stop_watchdog(task: Optional[asyncio.Task]) -> bool:
+    if task is None:
+        return False
+    if task.done() and not task.cancelled():
+        return bool(task.result())
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    return False
 
 
 def _files_touched(workspace: Path, before: set[str]) -> list[str]:
@@ -754,7 +833,7 @@ def _apply_signal(agent: CliAgent, model: str, signal: QuotaSignal) -> None:
 
 # un fallo de UN modelo :free (rate limit por minuto, sobrecarga, modelo retirado) no dice nada del resto del carril;
 # el cupo diario (quota_exhausted) sí es de la cuenta y nunca se reintenta con otro modelo
-OPENROUTER_MODEL_SIGNALS = ("rate_limit", "overloaded", "model_unavailable")
+OPENROUTER_MODEL_SIGNALS = ("rate_limit", "overloaded", "model_unavailable", "stalled")
 
 
 def _openrouter_fallback_eligible(agent: CliAgent, signal: QuotaSignal) -> bool:
@@ -896,7 +975,8 @@ async def _run_work_attempt(rt: JobRuntime, registry: ProviderRegistry, agent: C
             if await _monthly_budget_reached(agent):
                 outcome = AttemptOutcome(ok=False, error="monthly_budget")
             else:
-                outcome = await _run_attempt(rt, agent, model, rt.request.timeout_s or agent.timeout_s, task=rt.current_task)
+                outcome = await _run_attempt(rt, agent, model, rt.request.timeout_s or agent.timeout_s,
+                                             task=rt.current_task, idle_timeout_s=registry.delegation.idle_timeout_s)
             await _account_attempt(rt, agent, model, outcome)
     finally:
         agents_registry.adjust_running(agent.id, -1)
@@ -940,7 +1020,8 @@ async def _run_attempt_guarded(rt: JobRuntime, registry: ProviderRegistry, agent
         async with agent_sem:
             if await _monthly_budget_reached(agent):
                 return AttemptOutcome(ok=False, error="monthly_budget")
-            outcome = await _run_attempt(rt, agent, model, timeout_s, task=task, read_only=read_only)
+            outcome = await _run_attempt(rt, agent, model, timeout_s, task=task, read_only=read_only,
+                                        idle_timeout_s=registry.delegation.idle_timeout_s)
             await _account_attempt(rt, agent, model, outcome)
             return outcome
     finally:
@@ -1312,7 +1393,7 @@ async def _run_attempts(rt: JobRuntime, registry: ProviderRegistry, statuses: di
                     continue
                 _apply_signal(agent, model, outcome.signal)  # sin modelos de respaldo: el carril sigue el flujo normal
             tried.append(agent.id)
-            failed_status = "failed" if network or outcome.signal.kind == "model_unavailable" or (agent.base == "anthropic" and outcome.signal.kind == "overloaded") else "quota"
+            failed_status = "failed" if network or outcome.signal.kind in ("model_unavailable", "stalled") or (agent.base == "anthropic" and outcome.signal.kind == "overloaded") else "quota"
             if rt.request.agent_id:
                 job.status, job.error = failed_status, outcome.signal.excerpt
                 break

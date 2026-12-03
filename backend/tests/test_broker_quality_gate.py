@@ -24,7 +24,7 @@ def _script(monkeypatch, plan):
     """plan: lista de (agent_id, read_only, outcome) en el orden esperado de llamadas."""
     calls = []
 
-    async def fake(rt, agent, model, timeout_s, task=None, read_only=False):
+    async def fake(rt, agent, model, timeout_s, task=None, read_only=False, idle_timeout_s=0):
         calls.append((agent.id, read_only, task))
         exp_agent, exp_ro, outcome = plan.pop(0)
         assert (agent.id, read_only) == (exp_agent, exp_ro), f"llamada inesperada {(agent.id, read_only)}"
@@ -73,7 +73,7 @@ async def test_worker_aplica_manifiesto_y_emite_evento_files_deleted(env, monkey
         check=True,
     )
 
-    async def fake_worker(rt, agent, model, timeout_s, task=None, read_only=False):
+    async def fake_worker(rt, agent, model, timeout_s, task=None, read_only=False, idle_timeout_s=0):
         manifest = workspace / ".bipolar" / "jobs" / rt.job.id / "borrar.txt"
         manifest.parent.mkdir(parents=True, exist_ok=True)
         manifest.write_text("obsolete.txt\n", encoding="utf-8")
@@ -106,7 +106,7 @@ async def test_worker_borra_archivo_nuevo_en_directorio_nuevo(env, monkeypatch):
         check=True,
     )
 
-    async def fake_worker(rt, agent, model, timeout_s, task=None, read_only=False):
+    async def fake_worker(rt, agent, model, timeout_s, task=None, read_only=False, idle_timeout_s=0):
         nested = workspace / "fresh" / "nested.txt"
         nested.parent.mkdir()
         nested.write_text("new", encoding="utf-8")
